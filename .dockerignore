@@ -1,0 +1,21 @@
+# 编译产物
+*.db
+*.db-wal
+*.db-shm
+bin/
+dist/
+*.exe
+*.out
+server
+
+# 依赖缓存目录
+node_modules/
+vendor/
+
+# 临时代码目录
+.git/
+
+# 构建上下文中的评测/构建辅助文件（不进入镜像，但构建脚本仍从上下文根目录读取）
+# 注：build_benzhi_docker.sh 用于宿主机执行，BENZHI_README.md 用于交付说明
+build_benzhi_docker.sh
+BENZHI_README.md
