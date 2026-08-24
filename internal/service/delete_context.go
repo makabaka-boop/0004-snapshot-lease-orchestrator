@@ -47,8 +47,13 @@ func (r *deleteRequest) Cancel() {
 	r.cancel()
 }
 
+// Execute invokes the engine Delete. It deliberately does not cancel its own
+// context here: the deleteRequest's context is owned by deleteSnapshot, which
+// runs `defer req.Cancel()` for cleanup once the call returns. Cancelling before
+// Delete would hand a context-err to a context-respecting engine, making every
+// successful deletion appear to fail (context.Canceled) and forcing the release
+// into the failed/retry path even though the engine was available.
 func (r *deleteRequest) Execute() error {
-	r.Cancel()
 	return r.Engine().Delete(r.Context(), r.Source(), r.Reference())
 }
 
