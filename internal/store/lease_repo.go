@@ -81,8 +81,11 @@ func (r *LeaseRepository) ListExpiredActive(ctx context.Context, now time.Time) 
 }
 
 // ListExpiredActiveInto scans expired active leases into a caller-owned batch.
-// The batch is retained by the repository so repeated scans can reuse its
-// backing storage without allocating another pointer slice.
+// The batch's backing storage is reused across scans, but its length is reset
+// to zero before scanning so a previously retained result cannot bleed into a
+// later scan. Without that reset the same backing slice (still holding the
+// previous scan's lease pointers) would be returned even when the query
+// matches no rows, causing the caller to reprocess already-reclaimed leases.
 func (r *LeaseRepository) ListExpiredActiveInto(ctx context.Context, now time.Time, batch []*domain.Lease) ([]*domain.Lease, error) {
 	return r.listExpiredActive(ctx, now, batch)
 }
@@ -98,6 +101,7 @@ func (r *LeaseRepository) listExpiredActive(ctx context.Context, now time.Time, 
 	}
 	defer rows.Close()
 	out := r.selectExpiredBatch(batch)
+	out = out[:0] // drop prior scan's pointers without reallocating the backing array
 	for rows.Next() {
 		l, err := scanLease(rows)
 		if err != nil {
