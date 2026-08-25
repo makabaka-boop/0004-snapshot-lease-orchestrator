@@ -109,3 +109,94 @@ func TestAcquireMissingIdempotency(t *testing.T) {
 		t.Fatalf("expected 400, got %d", rec.Code)
 	}
 }
+
+type successfulDeleteEngine struct {
+	deleted bool
+}
+
+func (e *successfulDeleteEngine) Create(context.Context, *domain.SourceDatabase) (string, error) {
+	return "engine-snapshot-ref", nil
+}
+
+func (e *successfulDeleteEngine) Delete(context.Context, *domain.SourceDatabase, string) error {
+	e.deleted = true
+	return nil
+}
+
+func (e *successfulDeleteEngine) ConnectionString(_ *domain.SourceDatabase, ref string) string {
+	return "conn://" + ref
+}
+
+func TestReleaseWithFutureRequestDeadlineFinalizesState(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	now := time.Now()
+	src := &domain.SourceDatabase{
+		ID: "src-1", Name: "pg", Host: "127.0.0.1", Port: 5432, DBName: "db",
+		Engine: domain.EnginePostgres, Status: domain.SourceStatusActive,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.Source().Create(ctx, src); err != nil {
+		t.Fatalf("seed source: %v", err)
+	}
+
+	engine := &successfulDeleteEngine{}
+	registry := snapshot.NewRegistry()
+	registry.Set(domain.EnginePostgres, engine)
+	svc := service.New(st, registry, 60*time.Second, 24*time.Hour, "owner")
+	s := NewServer(svc)
+
+	acquired, err := svc.Acquire(ctx, service.AcquireRequest{
+		IdempotencyKey: "release-deadline-case", SourceDatabaseID: "src-1",
+		ResourceType: "readonly_snapshot", TTLSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	lease, snap, err := svc.Get(ctx, acquired.Lease.ID)
+	if err != nil {
+		t.Fatalf("get initial lease: %v", err)
+	}
+	if lease.Status != domain.LeaseStatusActive || snap.Status != domain.SnapshotStatusReady {
+		t.Fatalf("expected active/ready precondition, got lease=%s snapshot=%s", lease.Status, snap.Status)
+	}
+
+	deadlineCtx, cancel := context.WithDeadline(ctx, time.Now().Add(time.Minute))
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/leases/"+acquired.Lease.ID+"/release", nil).WithContext(deadlineCtx)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("release with future deadline: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var releaseResp struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &releaseResp); err != nil {
+		t.Fatalf("decode release response: %v", err)
+	}
+	if releaseResp.ID != acquired.Lease.ID || releaseResp.Status != string(domain.LeaseStatusReleased) {
+		t.Fatalf("expected released response for %s, got id=%q status=%q", acquired.Lease.ID, releaseResp.ID, releaseResp.Status)
+	}
+	if !engine.deleted {
+		t.Fatalf("expected external snapshot deletion to be confirmed")
+	}
+
+	getRec := doJSON(t, s.Handler(), http.MethodGet, "/v1/leases/"+acquired.Lease.ID, nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("get released lease: expected 200, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	lease, snap, err = svc.Get(ctx, acquired.Lease.ID)
+	if err != nil {
+		t.Fatalf("get final lease: %v", err)
+	}
+	if lease.Status != domain.LeaseStatusReleased || snap.Status != domain.SnapshotStatusReleased {
+		t.Fatalf("expected released/released final state, got lease=%s snapshot=%s", lease.Status, snap.Status)
+	}
+}

@@ -125,7 +125,10 @@ func (s *Service) releaseActive(releaseCtx context.Context, lease *domain.Lease)
 	}
 	cancelDelete()
 
-	return s.finalizeReleased(deleteCtx, lease, snap)
+	// Finalize on the request context, not the (now canceled) delete context:
+	// the cancellation only scopes the engine.Delete call and must not abort
+	// the commit that records the released state.
+	return s.finalizeReleased(releaseCtx, lease, snap)
 }
 
 func releaseDeleteContext(releaseCtx context.Context) (context.Context, context.CancelFunc) {
